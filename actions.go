@@ -25,6 +25,8 @@ type Backend interface {
 	Unmount(p Partition) error
 	// Eject powers the whole disk down after unmounting it (safely remove).
 	Eject(disk Disk) error
+	// CanEject reports whether Eject is supported at all.
+	CanEject() bool
 }
 
 // checkEnvironment verifies the external tools usbmnt relies on and picks the
@@ -42,23 +44,25 @@ func checkEnvironment(warn func(string)) (Backend, error) {
 		return nil, errors.New("lsblk is required to list block devices (it ships with util-linux)")
 	}
 
-	_, haveUDisks := exec.LookPath("udisksctl")
-	_, haveMount := exec.LookPath("mount")
+	_, udisksErr := exec.LookPath("udisksctl")
+	_, mountErr := exec.LookPath("mount")
+	_, umountErr := exec.LookPath("umount")
+	haveSysMount := mountErr == nil && umountErr == nil
 
-	if haveUDisks == nil {
+	if udisksErr == nil {
 		err := udisksReachable()
 		if err == nil {
 			return udisksBackend{}, nil
 		}
-		if haveMount != nil {
-			return nil, fmt.Errorf("udisks2 is installed but not responding (%v) and mount(8) is not available either", err)
+		if !haveSysMount {
+			return nil, fmt.Errorf("udisks2 is installed but not responding (%v) and mount(8)/umount(8) are not available either", err)
 		}
 		warnf(warn, "udisks2 is installed but not responding: %v", err)
 		warnf(warn, "falling back to mount(8), which requires root privileges")
 		return sysMountBackend{}, nil
 	}
 
-	if haveMount == nil {
+	if haveSysMount {
 		return sysMountBackend{}, nil
 	}
 	return nil, errors.New("no way to mount devices: install udisks2 (recommended, no root needed) or make sure mount(8) is available")
@@ -98,8 +102,9 @@ func warnf(warn func(string), format string, args ...any) {
 
 type udisksBackend struct{}
 
-func (udisksBackend) Name() string     { return "udisks2" }
-func (udisksBackend) NeedsRoot() bool  { return false }
+func (udisksBackend) Name() string    { return "udisks2" }
+func (udisksBackend) NeedsRoot() bool { return false }
+func (udisksBackend) CanEject() bool  { return true }
 
 func (udisksBackend) Mount(p Partition) (string, error) {
 	out, err := run("udisksctl", "mount", "-b", p.Path)
@@ -122,6 +127,9 @@ func (udisksBackend) Unmount(p Partition) error {
 
 func (udisksBackend) Eject(disk Disk) error {
 	_, err := run("udisksctl", "power-off", "-b", disk.Path)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "busy") {
+		return fmt.Errorf("%w — close programs that are still using the disk", err)
+	}
 	return err
 }
 
@@ -133,11 +141,16 @@ type sysMountBackend struct{}
 
 func (sysMountBackend) Name() string    { return "mount(8)" }
 func (sysMountBackend) NeedsRoot() bool { return true }
+func (sysMountBackend) CanEject() bool  { return false }
 
 func (sysMountBackend) Mount(p Partition) (string, error) {
 	mp, err := mountpointFor(p)
 	if err != nil {
 		return "", err
+	}
+	created := false
+	if _, statErr := os.Stat(mp); errors.Is(statErr, os.ErrNotExist) {
+		created = true
 	}
 	if err := os.MkdirAll(mp, 0o755); err != nil {
 		return "", err
@@ -147,7 +160,10 @@ func (sysMountBackend) Mount(p Partition) (string, error) {
 		args = append([]string{"-o", opts}, args...)
 	}
 	if _, err := run("mount", args...); err != nil {
-		_ = os.Remove(mp)
+		if created {
+			// Only clean up a directory this mount attempt created.
+			_ = os.Remove(mp)
+		}
 		return "", annotateMountError(err)
 	}
 	return mp, nil
@@ -166,9 +182,21 @@ func (sysMountBackend) Eject(Disk) error {
 	return errors.New("eject requires the udisks2 backend")
 }
 
+// invokingUser returns the user that should own files on the mounted
+// filesystem. When usbmnt was restarted with sudo, that is the original user,
+// not root.
+func invokingUser() (*user.User, error) {
+	if name := os.Getenv("SUDO_USER"); name != "" {
+		if u, err := user.Lookup(name); err == nil {
+			return u, nil
+		}
+	}
+	return user.Current()
+}
+
 // mountpointFor builds /run/media/<user>/<label>, matching what udisks does.
 func mountpointFor(p Partition) (string, error) {
-	u, err := user.Current()
+	u, err := invokingUser()
 	if err != nil {
 		return "", err
 	}
@@ -191,7 +219,7 @@ func mountpointFor(p Partition) (string, error) {
 
 // mountOptions returns options appropriate for the filesystem type.
 func mountOptions(fstype string) string {
-	u, err := user.Current()
+	u, err := invokingUser()
 	if err != nil {
 		return ""
 	}
@@ -228,11 +256,21 @@ func annotateUnmountError(err error) error {
 	return err
 }
 
+// opTimeout bounds mount / unmount / eject calls so the interface cannot get
+// stuck on a wedged device or a hung helper.
+const opTimeout = 60 * time.Second
+
 // run executes a command and returns combined output on error.
 func run(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("%s: timed out after %s", name, opTimeout)
+		}
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = err.Error()

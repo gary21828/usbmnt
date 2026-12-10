@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -132,12 +133,28 @@ func listPartitions(usbOnly bool) ([]Partition, error) {
 func listDisks() ([]Disk, error) {
 	out, err := exec.Command("lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,TRAN,SIZE,RM,FSTYPE,LABEL,VENDOR,MODEL,MOUNTPOINTS").Output()
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return nil, fmt.Errorf("lsblk: %s", strings.TrimSpace(string(ee.Stderr)))
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			msg := strings.TrimSpace(string(exitErr.Stderr))
+			if msg == "" {
+				msg = exitErr.Error()
+			}
+			low := strings.ToLower(msg)
+			if strings.Contains(low, "unknown column") || strings.Contains(low, "invalid option") {
+				msg += " (update util-linux for a recent lsblk)"
+			}
+			return nil, fmt.Errorf("lsblk: %s", msg)
 		}
-		return nil, fmt.Errorf("lsblk: %w (is util-linux recent enough to support --json?)", err)
+		return nil, fmt.Errorf("lsblk is required to list block devices (it ships with util-linux): %w", err)
 	}
 
+	return parseDisks(out)
+}
+
+// parseDisks turns `lsblk --json` output into disks with their mountable
+// filesystems. It is separate from listDisks so it can be tested without
+// touching the host's block devices.
+func parseDisks(out []byte) ([]Disk, error) {
 	var root struct {
 		Blockdevices []lsblkDev `json:"blockdevices"`
 	}
@@ -199,15 +216,13 @@ func walk(dev *lsblkDev, disk *Disk, parts *[]Partition) {
 // mount. Empty, swap and RAID members are skipped; LUKS is shown so the user
 // can see it, even though it must be unlocked first.
 func isMountable(dev *lsblkDev) bool {
-	fs := strings.ToLower(string(dev.FSType))
-	switch fs {
-	case "", "swap", "crypto_LUKS", "linux_raid_member", "LVM2_member":
-		// crypto_LUKS is intentionally listed so it shows up, but the
-		// mount action will fail until it is unlocked.
-		if fs == "crypto_LUKS" {
-			return true
-		}
+	switch strings.ToLower(string(dev.FSType)) {
+	case "", "swap", "linux_raid_member", "lvm2_member":
 		return false
+	case "crypto_luks":
+		// Listed so the user can see it, but mounting will fail until the
+		// container has been unlocked with cryptsetup.
+		return true
 	default:
 		return true
 	}

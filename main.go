@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 
@@ -20,15 +21,27 @@ const version = "1.0.0"
 func main() {
 	var showAll, list, ver bool
 	flag.BoolVar(&showAll, "a", false, "start by listing all disks, not just USB ones")
-	flag.BoolVar(&showAll, "all", false, "")
+	flag.BoolVar(&showAll, "all", false, "start by listing all disks, not just USB ones")
 	flag.BoolVar(&list, "l", false, "print the device table to stdout and exit")
-	flag.BoolVar(&list, "list", false, "")
+	flag.BoolVar(&list, "list", false, "print the device table to stdout and exit")
 	flag.BoolVar(&ver, "V", false, "print version and exit")
-	flag.BoolVar(&ver, "version", false, "")
+	flag.BoolVar(&ver, "version", false, "print version and exit")
 	flag.Parse()
 
 	if ver {
 		fmt.Println("usbmnt", version)
+		return
+	}
+
+	rows, err := listPartitions(!showAll)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "usbmnt:", err)
+		os.Exit(1)
+	}
+
+	// --list only needs lsblk, not a working mount backend.
+	if list {
+		printTable(rows)
 		return
 	}
 
@@ -38,17 +51,6 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "usbmnt:", err)
 		os.Exit(1)
-	}
-
-	rows, err := listPartitions(!showAll)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "usbmnt:", err)
-		os.Exit(1)
-	}
-
-	if list {
-		printTable(rows)
-		return
 	}
 
 	// The raw mount/umount backend needs root; offer to restart with sudo.
@@ -71,7 +73,7 @@ func main() {
 // printTable renders the --list output as a plain table.
 func printTable(rows []Partition) {
 	if len(rows) == 0 {
-		fmt.Println("no USB filesystems found")
+		fmt.Println("no filesystems found")
 		return
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
@@ -81,7 +83,9 @@ func printTable(rows []Partition) {
 			p.Path, humanSize(p.Size), p.FSType, pctOrDash(p.UsagePct), p.Label, p.DiskModel,
 			joinOr(p.Mountpoints, "-"))
 	}
-	w.Flush()
+	if err := w.Flush(); err != nil {
+		fmt.Fprintln(os.Stderr, "usbmnt: writing table:", err)
+	}
 }
 
 func pctOrDash(pct int) string {
@@ -95,11 +99,7 @@ func joinOr(list []string, empty string) string {
 	if len(list) == 0 {
 		return empty
 	}
-	out := list[0]
-	for _, s := range list[1:] {
-		out += ", " + s
-	}
-	return out
+	return strings.Join(list, ", ")
 }
 
 // reexecWithSudo replaces the process with `sudo usbmnt` when the raw mount

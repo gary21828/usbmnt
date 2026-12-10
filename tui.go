@@ -1,14 +1,13 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // ---------------------------------------------------------------------------
@@ -26,7 +25,7 @@ type scanTickMsg struct{}
 type spinnerTickMsg struct{}
 
 type opResultMsg struct {
-	path string // partition path
+	path string // partition (or disk, for eject) path
 	verb string // mount / unmount / eject
 	mp   string // mountpoint (mount only)
 	err  error
@@ -82,20 +81,19 @@ type confirmState struct {
 // ---------------------------------------------------------------------------
 
 type model struct {
-	backend  Backend
-	rows     []Partition
-	cursor   int
-	showAll  bool
-	help     bool
-	width    int
-	height   int
+	backend Backend
+	rows    []Partition
+	cursor  int
+	showAll bool
+	help    bool
+	width   int
+	height  int
 
-	status     string
-	statusLvl  statusLevel
-	confirm    *confirmState
-	busy       bool
-	spinner    int
-	lastScan   time.Time
+	status    string
+	statusLvl statusLevel
+	confirm   *confirmState
+	busy      bool
+	spinner   int
 }
 
 func newModel(b Backend, rows []Partition, showAll bool) model {
@@ -109,7 +107,7 @@ func newModel(b Backend, rows []Partition, showAll bool) model {
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(scanTick(), spinnerTick())
+	return scanTick()
 }
 
 func scanTick() tea.Cmd {
@@ -137,26 +135,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, scanTick()
 
 	case spinnerTickMsg:
-		if m.busy {
-			m.spinner++
-			return m, spinnerTick()
+		if !m.busy {
+			return m, nil
 		}
-		return m, nil
+		m.spinner++
+		return m, spinnerTick()
 
 	case scanMsg:
 		if msg.err != nil {
 			m.status = msg.err.Error()
 			m.statusLvl = lvlErr
-		} else {
-			m.rows = msg.rows
-			if m.cursor >= len(m.rows) {
-				m.cursor = max(0, len(m.rows)-1)
-			}
-			m.lastScan = time.Now()
-			if msg.manual {
-				m.status = fmt.Sprintf("rescanned: %d filesystem(s)", len(m.rows))
-				m.statusLvl = lvlOK
-			}
+			return m, nil
+		}
+		prev := m.selectedPath()
+		m.rows = msg.rows
+		m.keepSelection(prev)
+		if msg.manual {
+			m.status = fmt.Sprintf("rescanned: %d filesystem(s)", len(m.rows))
+			m.statusLvl = lvlOK
 		}
 		return m, nil
 
@@ -165,22 +161,52 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.status = msg.err.Error()
 			m.statusLvl = lvlErr
-		} else {
-			switch msg.verb {
-			case "mount":
-				m.status = fmt.Sprintf("mounted %s at %s", msg.path, msg.mp)
-			case "unmount":
-				m.status = fmt.Sprintf("unmounted %s", msg.path)
-			case "eject":
-				m.status = fmt.Sprintf("ejected %s", msg.path)
-			}
-			m.statusLvl = lvlOK
-			// Trigger an immediate rescan so the UI reflects the change.
-			return m, scanCmd(m.showAll, false)
+			return m, nil
 		}
-		return m, nil
+		switch msg.verb {
+		case "mount":
+			if msg.mp != "" {
+				m.status = fmt.Sprintf("mounted %s at %s", msg.path, msg.mp)
+			} else {
+				m.status = fmt.Sprintf("mounted %s", msg.path)
+			}
+		case "unmount":
+			m.status = fmt.Sprintf("unmounted %s", msg.path)
+		case "eject":
+			m.status = fmt.Sprintf("ejected %s", msg.path)
+		}
+		m.statusLvl = lvlOK
+		// Trigger an immediate rescan so the UI reflects the change.
+		return m, scanCmd(m.showAll, false)
 	}
 	return m, nil
+}
+
+// selectedPath returns the path of the highlighted partition, if any.
+func (m model) selectedPath() string {
+	if m.cursor >= 0 && m.cursor < len(m.rows) {
+		return m.rows[m.cursor].Path
+	}
+	return ""
+}
+
+// keepSelection moves the cursor to the same partition it was on before a
+// rescan, so devices appearing or disappearing above it do not move it.
+func (m *model) keepSelection(prev string) {
+	if prev != "" {
+		for i, p := range m.rows {
+			if p.Path == prev {
+				m.cursor = i
+				return
+			}
+		}
+	}
+	if m.cursor >= len(m.rows) {
+		m.cursor = max(0, len(m.rows)-1)
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
 }
 
 func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -190,8 +216,8 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case 'y', 'Y':
 			c := m.confirm
 			m.confirm = nil
-			m.busy = true
-			return m, doOp(m.backend, c.part, c.verb)
+			data := m.rows
+			return m.beginOp(doOp(m.backend, c.part, c.verb, data))
 		case 'n', 'N', tea.KeyEscape:
 			m.confirm = nil
 			m.status = "cancelled"
@@ -204,6 +230,14 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.help {
 		if msg.Code == '?' || msg.Code == tea.KeyEscape || msg.Code == 'q' {
 			m.help = false
+		}
+		return m, nil
+	}
+
+	// While an operation is in flight only quitting is allowed.
+	if m.busy {
+		if msg.Code == 'q' || msg.Code == tea.KeyEscape {
+			return m, tea.Quit
 		}
 		return m, nil
 	}
@@ -237,9 +271,14 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if len(m.rows) == 0 {
 			return m, nil
 		}
+		if !m.backend.CanEject() {
+			m.status = "eject is only available with the udisks2 backend"
+			m.statusLvl = lvlErr
+			return m, nil
+		}
 		p := m.rows[m.cursor]
 		m.confirm = &confirmState{part: p, verb: "eject"}
-		m.status = fmt.Sprintf("eject %s? (y/n)", p.DiskPath)
+		m.status = fmt.Sprintf("eject %s? its filesystems will be unmounted first (y/n)", p.DiskPath)
 		m.statusLvl = lvlPrompt
 		return m, nil
 
@@ -274,36 +313,52 @@ func (m model) do(verb string) (tea.Model, tea.Cmd) {
 	if len(m.rows) == 0 || m.busy {
 		return m, nil
 	}
-	m.busy = true
-	return m, doOp(m.backend, m.rows[m.cursor], verb)
+	return m.beginOp(doOp(m.backend, m.rows[m.cursor], verb, m.rows))
 }
 
-func doOp(b Backend, p Partition, verb string) tea.Cmd {
+// beginOp marks the model busy and starts both the work and the spinner.
+func (m model) beginOp(cmd tea.Cmd) (tea.Model, tea.Cmd) {
+	m.busy = true
+	m.spinner = 0
+	return m, tea.Batch(cmd, spinnerTick())
+}
+
+func doOp(b Backend, p Partition, verb string, rows []Partition) tea.Cmd {
 	return func() tea.Msg {
 		var mp string
 		var err error
+		resultPath := p.Path
 		switch verb {
 		case "mount":
 			mp, err = b.Mount(p)
 		case "unmount":
 			err = b.Unmount(p)
 		case "eject":
-			// Unmount every partition on the disk first, then power it off.
-			for _, other := range allOnDisk(p) {
-				if len(other.Mountpoints) > 0 {
-					if err = b.Unmount(other); err != nil {
-						return opResultMsg{path: p.DiskPath, verb: verb, err: err}
-					}
+			resultPath = p.DiskPath
+			if !b.CanEject() {
+				err = fmt.Errorf("eject requires the udisks2 backend")
+				break
+			}
+			// Unmount every mounted filesystem on the disk first; power-off
+			// fails while any of them is still in use.
+			for _, other := range rows {
+				if other.DiskPath != p.DiskPath || len(other.Mountpoints) == 0 {
+					continue
+				}
+				if uerr := b.Unmount(other); uerr != nil {
+					return opResultMsg{path: other.Path, verb: verb, err: uerr}
 				}
 			}
-			err = b.Eject(Disk{Path: p.DiskPath})
+			err = b.Eject(Disk{
+				Path:      p.DiskPath,
+				Model:     p.DiskModel,
+				Size:      p.DiskSize,
+				Transport: p.DiskTransport,
+			})
 		}
-		return opResultMsg{path: p.Path, verb: verb, mp: mp, err: err}
+		return opResultMsg{path: resultPath, verb: verb, mp: mp, err: err}
 	}
 }
-
-// allOnDisk is a stub here; the real scan supplies the full set.
-func allOnDisk(p Partition) []Partition { return []Partition{p} }
 
 func scanCmd(showAll, manual bool) tea.Cmd {
 	return func() tea.Msg {
@@ -316,36 +371,107 @@ func scanCmd(showAll, manual bool) tea.Cmd {
 // view
 // ---------------------------------------------------------------------------
 
-func (m model) View() string {
+func (m model) View() tea.View {
+	v := tea.NewView(m.render())
+	v.AltScreen = true
+	return v
+}
+
+func (m model) render() string {
 	if m.help {
 		return m.helpView()
 	}
 
 	var b strings.Builder
-	header := fmt.Sprintf("usbmnt  ·  %s  ·  %s", m.backend.Name(), map[bool]string{false: "USB only", true: "all disks"}[m.showAll])
-	b.WriteString(stHeader.Render(header) + "\n\n")
+	mode := "USB only"
+	if m.showAll {
+		mode = "all disks"
+	}
+	header := fmt.Sprintf("usbmnt  ·  %s  ·  %s  ·  %d filesystem(s)", m.backend.Name(), mode, len(m.rows))
+	b.WriteString(m.clip(stHeader.Render(header)))
+	b.WriteString("\n\n")
 
 	if len(m.rows) == 0 {
-		b.WriteString(stDim.Render("No filesystems found. Plug in a stick or press r to rescan.") + "\n")
+		b.WriteString(m.clip(stDim.Render("No filesystems found. Plug in a stick or press r to rescan.")))
+		b.WriteString("\n")
 	} else {
-		// Group by disk.
-		var lastDisk string
-		for i, p := range m.rows {
-			if p.DiskPath != lastDisk {
-				if lastDisk != "" {
-					b.WriteString("\n")
-				}
-				b.WriteString(stAccent.Render(fmt.Sprintf("%s  %s  %s", p.DiskPath, humanSize(p.DiskSize), p.DiskModel)) + "\n")
-				lastDisk = p.DiskPath
+		lines, selected, selectedHeader := m.listLines()
+		avail := m.height - 5 // header, blank, blank, status, footer
+		if m.height <= 0 {
+			avail = len(lines)
+		}
+		if avail < 1 {
+			avail = 1
+		}
+		if avail > len(lines) {
+			avail = len(lines)
+		}
+		start := 0
+		if len(lines) > avail {
+			start = selected - avail + 1
+			if start < 0 {
+				start = 0
 			}
-			b.WriteString(m.renderRow(i, p) + "\n")
+			// Keep the selected partition's disk header on screen when it fits.
+			if selectedHeader >= 0 && selectedHeader < start && selected-selectedHeader+1 <= avail {
+				start = selectedHeader
+			}
+			if start > len(lines)-avail {
+				start = len(lines) - avail
+			}
+		}
+		for _, line := range lines[start : start+avail] {
+			b.WriteString(m.clip(line))
+			b.WriteString("\n")
 		}
 	}
 
 	b.WriteString("\n")
-	b.WriteString(m.statusLine())
-	b.WriteString("\n" + stDim.Render("? help  ·  q quit"))
+	b.WriteString(m.clip(m.statusLine()))
+	b.WriteString("\n")
+	footer := "? help  ·  q quit"
+	if len(m.rows) > 0 {
+		footer = fmt.Sprintf("%d/%d  ·  %s", m.cursor+1, len(m.rows), footer)
+	}
+	b.WriteString(m.clip(stDim.Render(footer)))
 	return b.String()
+}
+
+// clip shortens a rendered line to the terminal width, keeping ANSI escapes
+// intact and marking the cut with an ellipsis.
+func (m model) clip(s string) string {
+	if m.width <= 0 {
+		return s
+	}
+	return ansi.Truncate(s, m.width, "…")
+}
+
+// listLines renders the scrollable body and reports the line indexes of the
+// selected partition and of its disk header.
+func (m model) listLines() (lines []string, selected, selectedHeader int) {
+	selected, selectedHeader = -1, -1
+	lastDisk := ""
+	cursorDisk := ""
+	if m.cursor >= 0 && m.cursor < len(m.rows) {
+		cursorDisk = m.rows[m.cursor].DiskPath
+	}
+	for i, p := range m.rows {
+		if p.DiskPath != lastDisk {
+			if lastDisk != "" {
+				lines = append(lines, "")
+			}
+			if p.DiskPath == cursorDisk && selectedHeader < 0 {
+				selectedHeader = len(lines)
+			}
+			lines = append(lines, stAccent.Render(fmt.Sprintf("%s  %s  %s", p.DiskPath, humanSize(p.DiskSize), p.DiskModel)))
+			lastDisk = p.DiskPath
+		}
+		if i == m.cursor {
+			selected = len(lines)
+		}
+		lines = append(lines, m.renderRow(i, p))
+	}
+	return lines, selected, selectedHeader
 }
 
 func (m model) renderRow(i int, p Partition) string {
@@ -373,6 +499,7 @@ func (m model) renderRow(i int, p Partition) string {
 }
 
 func usageBar(pct int) string {
+	pct = min(max(pct, 0), 100)
 	const width = 10
 	filled := pct * width / 100
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
@@ -414,13 +541,23 @@ func (m model) helpView() string {
 		stHelpKey.Render("Enter") + "  mount or unmount",
 		stHelpKey.Render("m") + "      mount",
 		stHelpKey.Render("u") + "      unmount",
-		stHelpKey.Render("e") + "      eject (confirm with y)",
+		stHelpKey.Render("e") + "      eject disk (confirm with y, udisks2 only)",
 		stHelpKey.Render("r") + "      rescan",
 		stHelpKey.Render("a") + "      toggle USB-only / all disks",
 		stHelpKey.Render("?") + "      this help",
 		stHelpKey.Render("q / Esc") + " quit",
 		"",
 		stDim.Render("Press ? or Esc to close"),
+	}
+	for i := range lines {
+		lines[i] = m.clip(lines[i])
+	}
+	if m.height > 0 && len(lines) > m.height {
+		if m.height > 1 {
+			lines = append(lines[:m.height-1], stDim.Render("…"))
+		} else {
+			lines = lines[:m.height]
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -431,7 +568,7 @@ func (m model) helpView() string {
 
 func runTUI(backend Backend, initial []Partition, showAll bool) error {
 	m := newModel(backend, initial, showAll)
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m)
 	_, err := p.Run()
 	return err
 }
