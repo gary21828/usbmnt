@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"charm.land/bubbletea/v2"
+	tea "charm.land/bubbletea/v2"
 	"github.com/mattn/go-runewidth"
 )
 
@@ -15,6 +15,7 @@ type mockBackend struct {
 
 func (m *mockBackend) Name() string    { return "mock" }
 func (m *mockBackend) NeedsRoot() bool { return false }
+func (m *mockBackend) CanEject() bool  { return true }
 func (m *mockBackend) Mount(p Partition) (string, error) {
 	m.mounts = append(m.mounts, p.Path)
 	return "/run/media/test/" + p.Name, nil
@@ -52,21 +53,51 @@ func keyPress(s string) tea.KeyPressMsg {
 	return tea.KeyPressMsg{Code: rune(s[0]), Text: s}
 }
 
+func updateModel(t *testing.T, m model, msg tea.Msg) (model, tea.Cmd) {
+	t.Helper()
+	next, cmd := m.Update(msg)
+	updated, ok := next.(model)
+	if !ok {
+		t.Fatalf("Update returned %T, want model", next)
+	}
+	return updated, cmd
+}
+
+func completeMockOp(t *testing.T, m model, cmd tea.Cmd) model {
+	t.Helper()
+	if !m.busy || cmd == nil {
+		t.Fatal("expected a pending operation")
+	}
+	msg := cmd()
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok || len(batch) != 2 {
+		t.Fatalf("expected an operation and spinner batch, got %T", msg)
+	}
+	// beginOp puts the mock operation first. Don't run the spinner or rescan.
+	result := batch[0]()
+	op, ok := result.(opResultMsg)
+	if !ok {
+		t.Fatalf("expected an operation result, got %T", result)
+	}
+	updated, _ := updateModel(t, m, op)
+	return updated
+}
+
 func TestCursorMovement(t *testing.T) {
-	m := newModel(mockBackend{}, fakeRows(), false)
-	m, _ = m.Update(keyPress("down"))
+	m := newModel(&mockBackend{}, fakeRows(), false)
+	m, _ = updateModel(t, m, keyPress("down"))
 	if m.cursor != 1 {
 		t.Fatalf("cursor = %d, want 1", m.cursor)
 	}
-	m, _ = m.Update(keyPress("up"))
+	m, _ = updateModel(t, m, keyPress("up"))
 	if m.cursor != 0 {
 		t.Fatalf("cursor = %d, want 0", m.cursor)
 	}
-	m, _ = m.Update(keyPress("G"))
+	m, _ = updateModel(t, m, keyPress("G"))
 	if m.cursor != 1 {
 		t.Fatalf("cursor = %d, want 1 (last)", m.cursor)
 	}
-	m, _ = m.Update(keyPress("g"))
+	m, _ = updateModel(t, m, keyPress("g"))
 	if m.cursor != 0 {
 		t.Fatalf("cursor = %d, want 0 (first)", m.cursor)
 	}
@@ -77,54 +108,53 @@ func TestMountUnmountKeys(t *testing.T) {
 	m := newModel(backend, fakeRows(), false)
 
 	// Enter on an unmounted partition should mount.
-	m, cmd := m.Update(keyPress("enter"))
-	if cmd == nil {
-		t.Fatal("expected a command")
+	m, cmd := updateModel(t, m, keyPress("enter"))
+	m = completeMockOp(t, m, cmd)
+	if m.busy || m.statusLvl != lvlOK || m.status != "mounted /dev/sdb1 at /run/media/test/sdb1" {
+		t.Fatalf("unexpected mount state: busy=%t, status=%q", m.busy, m.status)
 	}
-	// Simulate the result message.
-	m, _ = m.Update(opResultMsg{path: "/dev/sdb1", verb: "mount", mp: "/run/media/test/sdb1"})
 	if len(backend.mounts) != 1 || backend.mounts[0] != "/dev/sdb1" {
 		t.Fatalf("mounts = %v", backend.mounts)
 	}
 
 	// Move to the mounted one and unmount.
-	m, _ = m.Update(keyPress("down"))
-	m, cmd = m.Update(keyPress("u"))
-	if cmd == nil {
-		t.Fatal("expected a command")
+	m, _ = updateModel(t, m, keyPress("down"))
+	m, cmd = updateModel(t, m, keyPress("u"))
+	m = completeMockOp(t, m, cmd)
+	if m.busy || m.statusLvl != lvlOK || m.status != "unmounted /dev/sdb2" {
+		t.Fatalf("unexpected unmount state: busy=%t, status=%q", m.busy, m.status)
 	}
-	m, _ = m.Update(opResultMsg{path: "/dev/sdb2", verb: "unmount"})
 	if len(backend.unmounts) != 1 || backend.unmounts[0] != "/dev/sdb2" {
 		t.Fatalf("unmounts = %v", backend.unmounts)
 	}
 }
 
 func TestHelpOverlay(t *testing.T) {
-	m := newModel(mockBackend{}, fakeRows(), false)
-	m, _ = m.Update(keyPress("?"))
+	m := newModel(&mockBackend{}, fakeRows(), false)
+	m, _ = updateModel(t, m, keyPress("?"))
 	if !m.help {
 		t.Fatal("help overlay should be shown")
 	}
-	m, _ = m.Update(keyPress("?"))
+	m, _ = updateModel(t, m, keyPress("?"))
 	if m.help {
 		t.Fatal("help overlay should be hidden")
 	}
 }
 
 func TestToggleAll(t *testing.T) {
-	m := newModel(mockBackend{}, fakeRows(), false)
+	m := newModel(&mockBackend{}, fakeRows(), false)
 	if m.showAll {
 		t.Fatal("should start in USB-only mode")
 	}
-	m, _ = m.Update(keyPress("a"))
+	m, _ = updateModel(t, m, keyPress("a"))
 	if !m.showAll {
 		t.Fatal("should now show all disks")
 	}
 }
 
 func TestViewContainsDevice(t *testing.T) {
-	m := newModel(mockBackend{}, fakeRows(), false)
-	view := m.View()
+	m := newModel(&mockBackend{}, fakeRows(), false)
+	view := m.View().Content
 	if !strings.Contains(view, "/dev/sdb1") {
 		t.Fatalf("view missing device path:\n%s", view)
 	}
@@ -135,5 +165,5 @@ func TestViewContainsDevice(t *testing.T) {
 
 func TestWidth(t *testing.T) {
 	// Just ensure the width helper does not panic on typical strings.
-	_ = go-runewidth.StringWidth("hello 世界")
+	_ = runewidth.StringWidth("hello 世界")
 }

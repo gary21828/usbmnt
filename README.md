@@ -11,17 +11,17 @@ stick down ("eject") once its filesystems are unmounted.
 
 ### From source (recommended)
 
-Requires Go 1.22 or later (the module targets a recent Go). The current module path in `go.mod` is `usbmnt` (a local module). When publishing, change it to a full path such as `github.com/gary21828/usbmnt`.
+Requires Go 1.26.0 or later.
 
 ```sh
-git clone <repo-url> usbmnt
+git clone https://github.com/gary21828/usbmnt.git
 cd usbmnt
 go build -o usbmnt .
 # optional: install to PATH
 sudo cp usbmnt /usr/local/bin/
 ```
 
-Or, once the module path is set to a published repository:
+Or install directly with Go:
 
 ```sh
 go install github.com/gary21828/usbmnt@latest

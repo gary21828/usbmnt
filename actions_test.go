@@ -57,7 +57,7 @@ func TestCheckEnvironmentHealthyUDisks(t *testing.T) {
 }
 
 func TestCheckEnvironmentBrokenUDisksFallsBack(t *testing.T) {
-	fakePath(t, map[string]int{"lsblk": 0, "udisksctl": 1, "mount": 0})
+	fakePath(t, map[string]int{"lsblk": 0, "udisksctl": 1, "mount": 0, "umount": 0})
 	warn, warns := collectWarnings()
 
 	b, err := checkEnvironment(warn)
@@ -115,8 +115,8 @@ func TestCheckEnvironmentNoBackend(t *testing.T) {
 	}
 }
 
-func TestCheckEnvironmentMountOnly(t *testing.T) {
-	fakePath(t, map[string]int{"lsblk": 0, "mount": 0})
+func TestCheckEnvironmentMountPair(t *testing.T) {
+	fakePath(t, map[string]int{"lsblk": 0, "mount": 0, "umount": 0})
 	warn, warns := collectWarnings()
 
 	b, err := checkEnvironment(warn)
@@ -128,5 +128,13 @@ func TestCheckEnvironmentMountOnly(t *testing.T) {
 	}
 	if len(*warns) != 0 {
 		t.Fatalf("warnings = %v, want none (sudo prompt handles this)", *warns)
+	}
+}
+
+func TestCheckEnvironmentMountWithoutUmount(t *testing.T) {
+	fakePath(t, map[string]int{"lsblk": 0, "mount": 0})
+
+	if _, err := checkEnvironment(nil); err == nil || !strings.Contains(err.Error(), "no way to mount") {
+		t.Fatalf("expected no usable mount backend, got %v", err)
 	}
 }
